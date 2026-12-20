@@ -15,7 +15,6 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-PURPLE='\033[0;35m'
 CYAN='\033[0;36m'
 WHITE='\033[1;37m'
 NC='\033[0m' # No Color
@@ -30,8 +29,16 @@ STAR="★"
 VERSION="1.0.0"
 
 # Globals
-INSTALL_DIR="$HOME/droidvm"
-LOG_FILE="$INSTALL_DIR/setup.log"
+# State (logs) lives apart from the repo checkout so the final step can clone
+# into ~/droidvm without colliding with the log directory.
+STATE_DIR="${DROIDVM_STATE_DIR:-$HOME/.droidvm}"
+LOG_FILE="$STATE_DIR/setup.log"
+REPO_DIR="${DROIDVM_REPO_DIR:-$HOME/droidvm}"
+LEVEL="full"
+
+# Interactive input must come from the terminal, not stdin: under
+# `curl ... | bash` stdin IS the script, and `read` would swallow it.
+TTY="${DROIDVM_TTY:-/dev/tty}"
 
 # ==============================================================================
 # Helper Functions
@@ -48,11 +55,14 @@ print_banner() {
     echo -e "${NC}"
 }
 
+# Step numbers are tracked globally so they stay correct for every --level.
+STEP_INDEX=0
+STEP_TOTAL=0
+
 print_step() {
-    local step=$1
-    local total=$2
     local message=$3
-    echo -e "\n${BLUE}[${step}/${total}]${NC} ${WHITE}${message}${NC}"
+    STEP_INDEX=$((STEP_INDEX + 1))
+    echo -e "\n${BLUE}[${STEP_INDEX}/${STEP_TOTAL}]${NC} ${WHITE}${message}${NC}"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 }
 
@@ -76,26 +86,73 @@ log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"
 }
 
-check_termux() {
-    if [[ ! -d "/data/data/com.termux" ]]; then
-        print_error "This script must be run in Termux"
-        exit 1
-    fi
+# ask VAR "prompt" -- read one line from the terminal into VAR
+ask() {
+    local __var=$1 __prompt=$2 __reply=""
+    printf '%s' "$__prompt" >&2
+    IFS= read -r __reply < "$TTY" || true
+    printf -v "$__var" '%s' "$__reply"
+}
+
+pause() {
+    local _ignored
+    ask _ignored "$1"
+}
+
+usage() {
+    cat << USAGE
+DroidVM Setup v${VERSION}
+
+Usage: ./setup.sh [--level basic|private|public|full] [--help]
+
+Levels:
+  basic    base packages, SSH, tmux, Python + uv
+  private  basic + Tailscale walkthrough (reach the phone from anywhere)
+  public   basic + Ubuntu (proot) + Cloudflare Tunnel (public HTTPS)
+  full     everything (default)
+USAGE
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --level)
+                [[ $# -ge 2 ]] || { print_error "--level needs a value"; usage; exit 2; }
+                LEVEL="$2"; shift 2 ;;
+            --level=*)
+                LEVEL="${1#*=}"; shift ;;
+            -h|--help)
+                usage; exit 0 ;;
+            *)
+                print_error "Unknown argument: $1"; usage; exit 2 ;;
+        esac
+    done
+    case "$LEVEL" in
+        basic|private|public|full) ;;
+        *) print_error "Invalid level: $LEVEL"; usage; exit 2 ;;
+    esac
+}
+
+# Prints the ordered list of setup steps for a level.
+steps_for_level() {
+    local base="setup_base_packages setup_ssh setup_tmux setup_python"
+    case "$1" in
+        basic)   echo "$base setup_droidvm_tools" ;;
+        private) echo "$base setup_tailscale_guide setup_droidvm_tools" ;;
+        public)  echo "$base setup_proot_ubuntu setup_cloudflared setup_droidvm_tools" ;;
+        full)    echo "$base setup_tailscale_guide setup_proot_ubuntu setup_cloudflared setup_droidvm_tools" ;;
+    esac
 }
 
 check_network() {
-    if ! ping -c 1 google.com &> /dev/null; then
-        print_error "No network connection"
-        exit 1
-    fi
+    curl -fsS --max-time 10 -o /dev/null https://github.com 2>/dev/null
 }
 
-check_storage() {
-    local available=$(df -h $HOME | awk 'NR==2 {print $4}' | sed 's/G//')
-    if (( $(echo "$available < 1" | bc -l) )); then
-        print_warning "Low storage space: ${available}GB available"
-    fi
-    echo "$available"
+# Prints free space in $HOME as whole GB (integer). No bc dependency.
+free_gb() {
+    local kb
+    kb=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')
+    echo $(( ${kb:-0} / 1024 / 1024 ))
 }
 
 # ==============================================================================
@@ -113,8 +170,8 @@ preflight_checks() {
         exit 1
     fi
 
-    # Check network
-    if ping -c 1 google.com &> /dev/null; then
+    # Check network (ping is often unavailable/blocked on Android)
+    if check_network; then
         print_success "Network connectivity"
     else
         print_error "No network connection"
@@ -122,18 +179,25 @@ preflight_checks() {
     fi
 
     # Check storage
-    local storage=$(check_storage)
-    print_success "Storage available: ${storage}GB"
+    local storage
+    storage=$(free_gb)
+    if (( storage < 1 )); then
+        print_warning "Low storage space: under 1GB free (Ubuntu needs ~1GB)"
+    else
+        print_success "Storage available: ${storage}GB"
+    fi
 
     # Check Android version
-    local android_version=$(getprop ro.build.version.release 2>/dev/null || echo "Unknown")
+    local android_version
+    android_version=$(getprop ro.build.version.release 2>/dev/null || echo "Unknown")
     print_info "Android version: $android_version"
 
     echo ""
     print_warning "Important: Disable battery optimization for Termux!"
     print_info "Go to: Settings → Apps → Termux → Battery → Unrestricted"
     echo ""
-    read -p "Press ENTER to continue (or Ctrl+C to exit)..."
+    print_info "Setup level: $LEVEL"
+    pause "Press ENTER to continue (or Ctrl+C to exit)..."
 }
 
 setup_base_packages() {
@@ -157,6 +221,7 @@ setup_base_packages() {
         wget \
         curl \
         python \
+        python-pip \
         proot-distro \
         >> "$LOG_FILE" 2>&1
 
@@ -171,13 +236,14 @@ setup_ssh() {
 
     # Set password
     echo -e "\n${YELLOW}Set a password for SSH access:${NC}"
-    passwd
+    passwd < "$TTY"
 
-    # Start SSH
-    sshd
+    # Start SSH (no-op if already running)
+    pgrep -x sshd > /dev/null || sshd
 
     # Get IP
-    local ip=$(ip addr show wlan0 2>/dev/null | grep 'inet ' | awk '{print $2}' | cut -d/ -f1)
+    local ip
+    ip=$(ip addr show wlan0 2>/dev/null | grep 'inet ' | awk '{print $2}' | cut -d/ -f1)
 
     print_success "SSH server started on port 8022"
     print_info "Connect with: ssh -p 8022 $(whoami)@${ip:-YOUR_IP}"
@@ -232,7 +298,8 @@ EOF
 
     print_success "tmux configuration installed"
 
-    # Add helpful aliases
+    # Add helpful aliases (once)
+    if ! grep -q "# DroidVM aliases" ~/.bashrc 2>/dev/null; then
     cat >> ~/.bashrc << 'EOF'
 
 # DroidVM aliases
@@ -240,6 +307,7 @@ alias ta='tmux attach -t'
 alias tl='tmux ls'
 alias tn='tmux new -s'
 EOF
+    fi
 
     print_success "tmux aliases added"
     log "tmux setup completed"
@@ -250,13 +318,13 @@ setup_python() {
 
     log "Setting up Python"
 
-    # Upgrade pip
-    pip install --upgrade pip >> "$LOG_FILE" 2>&1
-    print_success "pip upgraded"
-
-    # Install uv (fast package manager)
-    pip install uv >> "$LOG_FILE" 2>&1
-    print_success "uv package manager installed"
+    # Termux forbids `pip install --upgrade pip` (it breaks the python-pip
+    # package), so pip is managed by pkg. uv ships as a native Termux package.
+    if pkg install -y uv >> "$LOG_FILE" 2>&1 || pip install uv >> "$LOG_FILE" 2>&1; then
+        print_success "uv package manager installed"
+    else
+        print_warning "Could not install uv (see $LOG_FILE); pip still works"
+    fi
 
     print_info "Python $(python --version | cut -d' ' -f2) ready"
     log "Python setup completed"
@@ -277,7 +345,8 @@ setup_tailscale_guide() {
     echo "  ssh -p 8022 $(whoami)@YOUR_TAILSCALE_IP"
     echo ""
 
-    read -p "Press ENTER when done, or 's' to skip: " choice
+    local choice
+    ask choice "Press ENTER when done, or 's' to skip: "
     if [[ "$choice" == "s" ]]; then
         print_warning "Skipped Tailscale setup"
     else
@@ -293,8 +362,12 @@ setup_proot_ubuntu() {
     echo -e "${CYAN}Installing Ubuntu via proot-distro...${NC}"
     echo "This may take several minutes..."
 
-    proot-distro install ubuntu >> "$LOG_FILE" 2>&1
-    print_success "Ubuntu rootfs installed"
+    if proot-distro login ubuntu -- true > /dev/null 2>&1; then
+        print_success "Ubuntu already installed"
+    else
+        proot-distro install ubuntu >> "$LOG_FILE" 2>&1
+        print_success "Ubuntu rootfs installed"
+    fi
 
     # Pre-configure Ubuntu
     echo -e "${CYAN}Pre-configuring Ubuntu...${NC}"
@@ -313,7 +386,8 @@ setup_cloudflared() {
 
     echo -e "\n${WHITE}Cloudflare Tunnel gives you public HTTPS URLs.${NC}\n"
 
-    read -p "Do you have a domain on Cloudflare? [y/n]: " has_domain
+    local has_domain tunnel_name subdomain domain
+    ask has_domain "Do you have a domain on Cloudflare? [y/n]: "
 
     if [[ "$has_domain" != "y" ]]; then
         print_warning "Skipping Cloudflare Tunnel setup"
@@ -341,23 +415,24 @@ setup_cloudflared() {
     echo "A URL will be printed. Open it in your browser and authorize."
     echo ""
 
-    proot-distro login ubuntu -- cloudflared tunnel login
+    proot-distro login ubuntu -- cloudflared tunnel login < "$TTY"
 
     print_success "Authenticated with Cloudflare"
 
     # Create tunnel
-    read -p "Enter a name for your tunnel (e.g., droidvm-tunnel): " tunnel_name
+    ask tunnel_name "Enter a name for your tunnel (e.g., droidvm-tunnel): "
 
     proot-distro login ubuntu -- cloudflared tunnel create "$tunnel_name" 2>&1 | tee -a "$LOG_FILE"
 
     print_success "Tunnel '$tunnel_name' created"
 
     # Get tunnel ID
-    local tunnel_id=$(proot-distro login ubuntu -- cloudflared tunnel list | grep "$tunnel_name" | awk '{print $1}')
+    local tunnel_id
+    tunnel_id=$(proot-distro login ubuntu -- cloudflared tunnel list | awk -v n="$tunnel_name" '$2 == n {print $1}')
 
     # Configure ingress
-    read -p "Enter subdomain for API (e.g., api): " subdomain
-    read -p "Enter your domain (e.g., example.com): " domain
+    ask subdomain "Enter subdomain for API (e.g., api): "
+    ask domain "Enter your domain (e.g., example.com): "
 
     proot-distro login ubuntu -- bash -c "
         cat > /root/.cloudflared/config.yml << EOFCFG
@@ -390,17 +465,20 @@ EOFCFG
 }
 
 setup_droidvm_tools() {
-    print_step 8 8 "Installing DroidVM Tools API"
+    print_step 8 8 "Fetching DroidVM guides"
 
     log "Installing DroidVM Tools"
 
-    echo -e "${CYAN}Cloning droidvm...${NC}"
-    git clone https://github.com/myselfshravan/droidvm.git ~/droidvm >> "$LOG_FILE" 2>&1
-    print_success "Repository cloned"
+    if [[ -d "$REPO_DIR/.git" ]]; then
+        git -C "$REPO_DIR" pull --ff-only >> "$LOG_FILE" 2>&1 || true
+        print_success "Repository already present at $REPO_DIR"
+    else
+        echo -e "${CYAN}Cloning droidvm...${NC}"
+        git clone https://github.com/myselfshravan/droidvm.git "$REPO_DIR" >> "$LOG_FILE" 2>&1
+        print_success "Repository cloned"
+    fi
 
-    cd ~/droidvm
-
-    print_info "DroidVM repository cloned to ~/droidvm"
+    print_info "DroidVM repository at $REPO_DIR"
     print_info "You can now build your own API using the setup as reference"
     print_info "See docs/ folder for guides and examples"
 
@@ -416,7 +494,8 @@ finalize() {
     echo "╚═══════════════════════════════════════════════════╝"
     echo -e "${NC}"
 
-    local ip=$(ip addr show wlan0 2>/dev/null | grep 'inet ' | awk '{print $2}' | cut -d/ -f1)
+    local ip
+    ip=$(ip addr show wlan0 2>/dev/null | grep 'inet ' | awk '{print $2}' | cut -d/ -f1)
 
     echo -e "${WHITE}Your phone is now a cloud server!${NC}\n"
 
@@ -435,9 +514,9 @@ finalize() {
     echo ""
 
     echo "Next steps:"
-    echo "  1. Build your API following the guides in ~/droidvm/docs/"
+    echo "  1. Build your API following the guides in $REPO_DIR/docs/"
     echo "  2. Test with: curl http://localhost:8000/status"
-    echo "  3. Read docs: less ~/droidvm/README.md"
+    echo "  3. Read docs: less $REPO_DIR/README.md"
     echo ""
 
     echo -e "${CYAN}Need help? https://github.com/myselfshravan/droidvm/issues${NC}"
@@ -452,25 +531,26 @@ finalize() {
 # ==============================================================================
 
 main() {
+    parse_args "$@"
     print_banner
 
-    # Create install directory
-    mkdir -p "$INSTALL_DIR"
+    mkdir -p "$STATE_DIR"
     touch "$LOG_FILE"
 
-    log "DroidVM Setup started - Version $VERSION"
+    log "DroidVM Setup started - Version $VERSION - level $LEVEL"
 
     preflight_checks
-    setup_base_packages
-    setup_ssh
-    setup_tmux
-    setup_python
-    setup_tailscale_guide
-    setup_proot_ubuntu
-    setup_cloudflared
-    setup_droidvm_tools
+    local step steps
+    steps=$(steps_for_level "$LEVEL")
+    STEP_TOTAL=$(wc -w <<< "$steps" | tr -d ' ')
+    for step in $steps; do
+        "$step"
+    done
     finalize
 }
 
-# Run main
-main "$@"
+# Run main unless sourced (tests source this file to exercise the helpers).
+# Under `curl | bash`, BASH_SOURCE is empty, so main still runs.
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+    main "$@"
+fi
