@@ -1,7 +1,8 @@
 # DroidVM
 
-> Turn your old Android phone into a home server. No root required.
+> **Your old Android phone is a 24/7 Linux server. One command, no root, zero cloud bill.**
 
+[![CI](https://github.com/myselfshravan/droidvm/actions/workflows/ci.yml/badge.svg)](https://github.com/myselfshravan/droidvm/actions/workflows/ci.yml)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-api.droidvm.dev-brightgreen)](https://api.droidvm.dev/status)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](<https://img.shields.io/badge/Platform-Android%20(Termux)-blue>)](https://termux.dev)
@@ -10,49 +11,75 @@
 
 ## What is DroidVM?
 
-DroidVM is a setup guide and script for turning an old Android phone into a mini home server using [Termux](https://termux.dev). Instead of letting your old phone collect dust, you can run a terminal emulator and host services from it.
+DroidVM turns the phone in your drawer into a real, internet-facing server. One script sets up SSH, tmux, Python + uv, a full Ubuntu userland and a **public HTTPS endpoint through Cloudflare Tunnel**, all on a stock, unrooted Android phone running [Termux](https://termux.dev).
 
-The phone runs Termux - a Linux environment for Android. From there, you can SSH into it, run Python scripts, set up tunnels, and even expose services to the internet via Cloudflare Tunnel.
+**Proof:** [`api.droidvm.dev/status`](https://api.droidvm.dev/status) is served from a phone sitting on a shelf at home: live memory, CPU and uptime, over HTTPS, through Cloudflare's edge.
 
-**Live Example:** [https://api.droidvm.dev/status](https://api.droidvm.dev/status) - A simple status API running on an actual phone at home.
+## Why it's cool
 
----
-
-## Why DroidVM?
-
-- Old phone sitting in a drawer? Give it a purpose
-- Learn how Linux, SSH, networking, and tunneling actually work
-- No monthly cloud bills - you own the hardware
-- Understand in-depth how home infrastructure can work
-- Fun project to build
+- **An 8-core ARM64 box you already own.** Your old flagship beats a $5 VPS on cores and RAM, idles on a few watts, and has a built-in UPS (the battery).
+- **Public HTTPS, no port forwarding, no static IP.** Cloudflare Tunnel dials *out* from the phone, so it works behind CGNAT, hostel Wi-Fi or mobile data.
+- **No root, no flashing, no warranty void.** Stock Android plus Termux from F-Droid. Uninstall Termux and the phone is back to normal.
+- **Private access from anywhere.** Tailscale puts the phone on your tailnet: `ssh -p 8022 you@100.x.x.x` from a café.
+- **Real Linux.** `proot-distro` gives you a full Ubuntu for anything Termux doesn't package (cloudflared, apt tooling).
 
 ---
 
 ## Quick Start
 
 ```bash
-# On your Android phone with Termux installed:
+# On your Android phone, inside Termux (F-Droid build):
 curl -fsSL https://raw.githubusercontent.com/myselfshravan/droidvm/main/setup.sh | bash
 ```
+
+Prompts read from your terminal, so the one-liner is fully interactive. Pick how far to go with `--level`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/myselfshravan/droidvm/main/setup.sh | bash -s -- --level basic
+```
+
+| Level     | What you get                                                  |
+| --------- | ------------------------------------------------------------- |
+| `basic`   | base packages, SSH on :8022, tmux, Python + uv                |
+| `private` | `basic` + Tailscale walkthrough (reach it from anywhere)      |
+| `public`  | `basic` + Ubuntu (proot) + Cloudflare Tunnel (public HTTPS)   |
+| `full`    | everything (default)                                          |
 
 Or clone and run:
 
 ```bash
 git clone https://github.com/myselfshravan/droidvm.git
 cd droidvm
-chmod +x setup.sh
-./setup.sh
+./setup.sh --help
+./setup.sh --level full
 ```
 
-The interactive setup wizard guides you through:
+The script is safe to re-run: it skips an existing Ubuntu install, an already-running `sshd`, existing aliases and an existing checkout. Logs go to `~/.droidvm/setup.log`.
 
-1. Installing base packages (openssh, tmux, python, etc.)
-2. Configuring SSH access on port 8022
-3. Setting up tmux for persistent sessions
-4. Installing Python environment with uv
-5. Setting up proot-distro with Ubuntu
-6. Optionally configuring Cloudflare Tunnel for public access
-7. Optionally setting up Tailscale for VPN access
+### How the setup flows
+
+```mermaid
+flowchart LR
+    A["curl | bash"] --> B[Pre-flight<br/>Termux, network, storage]
+    B --> C[Base packages<br/>openssh, tmux, python, proot-distro]
+    C --> D[SSH :8022 + tmux + uv]
+    D -->|private / full| E[Tailscale<br/>private VPN]
+    D -->|public / full| F[Ubuntu via proot]
+    F --> G[cloudflared tunnel<br/>DNS route + tmux session]
+    E --> H[Done: ssh / https]
+    G --> H
+```
+
+### Run the tests
+
+The installer's logic (level selection, argument parsing, pipe-safe prompts, storage check) is covered by an offline test suite that runs on any machine with bash:
+
+```bash
+bash tests/setup_test.sh
+shellcheck -x setup.sh tests/setup_test.sh
+```
+
+CI runs both on every push and PR.
 
 ---
 
